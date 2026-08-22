@@ -1,0 +1,38 @@
+appId: app.discordia.desktop
+productName: Discórdia
+executableName: discordia-desktop
+artifactName: ${name}-${version}-${os}-${arch}.${ext}
+
+directories:
+  output: dist
+  buildResources: build
+
+files:
+  - index.html
+  - dist-electron/**
+  - src/picker.html
+  - build/icon.png
+  - "!**/*.map"
+
+linux:
+  category: Network
+  maintainer: eme
+  icon: build/icon.png
+  syncDesktopName: true
+  target:
+    - target: AppImage
+      arch: [x64]
+    - target: deb
+      arch: [x64]
+    - target: rpm
+      arch: [x64]
+
+win:
+  icon: build/icon.png
+  target:
+    - target: nsis
+      arch: [x64]
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true

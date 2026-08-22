@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <title>Compartilhar tela</title>
+  <style>
+    :root {
+      --bg: #0a0b16;
+      --panel: #121423;
+      --border: #262a42;
+      --text: #eef0ff;
+      --text-dim: #b9bede;
+      --a1: #6c7bff;
+      --a2: #a855f7;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: Inter Variable, Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      user-select: none;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      -webkit-app-region: drag;
+      flex: none;
+    }
+    header h1 {
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: 0.2px;
+    }
+    header button {
+      -webkit-app-region: no-drag;
+      width: 30px; height: 30px;
+      border: 0; border-radius: 8px;
+      background: transparent;
+      color: var(--text-dim);
+      font-size: 16px;
+      cursor: pointer;
+      line-height: 1;
+    }
+    header button:hover { background: rgba(255, 255, 255, 0.08); color: var(--text); }
+    main {
+      flex: 1;
+      overflow-y: auto;
+      padding: 18px;
+    }
+    .section-title {
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--text-dim);
+      margin: 4px 2px 10px;
+    }
+    .section-title:not(:first-child) { margin-top: 18px; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 12px;
+    }
+    .card {
+      border: 2px solid var(--border);
+      border-radius: 12px;
+      background: var(--panel);
+      padding: 8px;
+      cursor: pointer;
+      outline: none;
+      transition: border-color 0.15s ease, transform 0.1s ease;
+    }
+    .card:hover, .card:focus-visible {
+      border-color: var(--a1);
+      transform: translateY(-1px);
+    }
+    .card.selected {
+      border-color: var(--a2);
+    }
+    .card img.thumb {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      object-fit: contain;
+      border-radius: 8px;
+      background: #05060c;
+      display: block;
+    }
+    .card .label {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .card .label img.icon { width: 16px; height: 16px; flex: none; }
+    .card .label span {
+      font-size: 13px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .empty, .loading {
+      color: var(--text-dim);
+      text-align: center;
+      padding: 48px 0;
+      font-size: 14px;
+    }
+    footer {
+      flex: none;
+      padding: 10px 18px;
+      border-top: 1px solid var(--border);
+      color: var(--text-dim);
+      font-size: 12px;
+      text-align: center;
+    }
+    kbd {
+      background: rgba(255, 255, 255, 0.08);
+      border-radius: 4px;
+      padding: 1px 6px;
+      font-family: inherit;
+      font-size: 11px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Escolha o que compartilhar</h1>
+    <button type="button" id="close" title="Cancelar (Esc)">✕</button>
+  </header>
+  <main>
+    <div class="loading" id="status">Carregando telas e janelas…</div>
+    <div id="screens-wrap" hidden>
+      <div class="section-title">Telas</div>
+      <div class="grid" id="screens"></div>
+    </div>
+    <div id="windows-wrap" hidden>
+      <div class="section-title">Janelas</div>
+      <div class="grid" id="windows"></div>
+    </div>
+  </main>
+  <footer>Enter seleciona · setas navegam · <kbd>Esc</kbd> cancela</footer>
+
+  <script>
+    const statusEl = document.getElementById('status');
+    const screensWrap = document.getElementById('screens-wrap');
+    const windowsWrap = document.getElementById('windows-wrap');
+
+    let cards = [];
+    let focusIndex = -1;
+
+    function makeCard(source) {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'card';
+      card.dataset.id = source.id;
+
+      const thumb = document.createElement('img');
+      thumb.className = 'thumb';
+      thumb.src = source.thumb || 'data:image/gif;base64,R0lGODlhAQABAAAAACw=';
+      thumb.alt = '';
+      card.appendChild(thumb);
+
+      const label = document.createElement('div');
+      label.className = 'label';
+      if (source.icon) {
+        const icon = document.createElement('img');
+        icon.className = 'icon';
+        icon.src = source.icon;
+        icon.alt = '';
+        label.appendChild(icon);
+      }
+      const name = document.createElement('span');
+      name.textContent = source.name || source.id;
+      name.title = source.name || source.id;
+      label.appendChild(name);
+      card.appendChild(label);
+
+      card.addEventListener('click', () => choose(source.id));
+      return card;
+    }
+
+    function render(sources) {
+      const screens = sources.filter((s) => s.id.startsWith('screen:'));
+      const windows = sources.filter((s) => s.id.startsWith('window:'));
+
+      if (!sources.length) {
+        statusEl.textContent = 'Nenhuma tela ou janela disponível.';
+        statusEl.className = 'empty';
+        return;
+      }
+
+      statusEl.hidden = true;
+      if (screens.length) {
+        for (const s of screens) document.getElementById('screens').appendChild(makeCard(s));
+        screensWrap.hidden = false;
+      }
+      if (windows.length) {
+        for (const s of windows) document.getElementById('windows').appendChild(makeCard(s));
+        windowsWrap.hidden = false;
+      }
+
+      cards = [...document.querySelectorAll('.card')];
+      focusCard(0);
+    }
+
+    function choose(id) {
+      window.discordia.selectSource(id);
+    }
+
+    function cancel() {
+      window.discordia.cancelPicker();
+    }
+
+    function focusCard(index) {
+      if (!cards.length) return;
+      focusIndex = (index + cards.length) % cards.length;
+      cards[focusIndex].focus();
+      cards[focusIndex].scrollIntoView({ block: 'nearest' });
+    }
+
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') { event.preventDefault(); cancel(); return; }
+      if (!cards.length) return;
+      const cols = gridColumns();
+      if (event.key === 'ArrowRight') { event.preventDefault(); focusCard(focusIndex + 1); }
+      else if (event.key === 'ArrowLeft') { event.preventDefault(); focusCard(focusIndex - 1); }
+      else if (event.key === 'ArrowDown') { event.preventDefault(); focusCard(focusIndex + cols); }
+      else if (event.key === 'ArrowUp') { event.preventDefault(); focusCard(focusIndex - cols); }
+    });
+
+    function gridColumns() {
+      const first = cards[0];
+      if (!first) return 1;
+      const top = first.getBoundingClientRect().top;
+      return Math.max(1, cards.filter((c) => c.getBoundingClientRect().top === top).length);
+    }
+
+    document.getElementById('close').addEventListener('click', cancel);
+    window.addEventListener('keydown', (e) => { if (e.key === 'Enter' && focusIndex >= 0 && document.activeElement === document.body) cards[focusIndex]?.click(); });
+
+    window.discordia.onSources(render);
+  </script>
+</body>
+</html>
