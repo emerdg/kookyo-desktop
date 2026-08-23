@@ -6,6 +6,7 @@ import {
   Menu,
   desktopCapturer,
   ipcMain,
+  net,
   screen,
   session,
   shell,
@@ -141,6 +142,7 @@ function createMainWindow(): BrowserWindow {
     if (mainWindow === win) mainWindow = null;
   });
 
+  scheduleBootUpdateCheck(win);
   void win.loadURL(SITE_URL).catch(() => {
     void win.loadFile(path.join(__dirname, '..', 'index.html'));
   });
@@ -150,6 +152,29 @@ function createMainWindow(): BrowserWindow {
   }
 
   return win;
+}
+
+/**
+ * Uma vez por sessão, no primeiro carregamento do site: se a versão publicada
+ * (version.txt no hosting) for mais nova que a renderizada, recarrega em
+ * silêncio — antes de qualquer uso, sem derrubar nada. Offline ou fallback
+ * local (sem __APP_VERSION__): ignora.
+ */
+function scheduleBootUpdateCheck(win: BrowserWindow): void {
+  win.webContents.once('did-finish-load', () => {
+    void (async () => {
+      try {
+        const res = await net.fetch(`${SITE_URL}/version.txt`, { cache: 'no-store' });
+        if (!res.ok) return;
+        const online = (await res.text()).trim();
+        const local = await win.webContents.executeJavaScript('window.__APP_VERSION__', true);
+        if (!online || !local || online === local) return;
+      } catch {
+        return; // offline ou página local: nada a fazer
+      }
+      if (!win.isDestroyed()) void win.loadURL(SITE_URL).catch(() => undefined);
+    })();
+  });
 }
 
 function isAllowedUrl(rawUrl: string): boolean {
