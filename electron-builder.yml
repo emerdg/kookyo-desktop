@@ -20,31 +20,25 @@ linux:
   icon: build/icon.png
   syncDesktopName: true
   target:
-    - target: AppImage
-      arch: [x64]
-    - target: deb
-      arch: [x64]
-    - target: rpm
-      arch: [x64]
-  # Dependências de sistema declaradas no .deb (base GTK/NSS do Electron;
-  # portais de captura do Wayland vêm do desktop distro por padrão)
-  deb:
-    depends:
-      - libgtk-3-0
-      - libnotify4
-      - libnss3
-      - libxss1
-      - libxtst6
-      - xdg-utils
-      - libatspi2.0-0
-      - libuuid1
-      - libsecret-1-0
+    - AppImage
+    - deb
+    - rpm
+  # Dependências do .deb (GTK/NSS base do Electron)
+  depends:
+    - libgtk-3-0
+    - libnotify4
+    - libnss3
+    - libxss1
+    - libxtst6
+    - xdg-utils
+    - libatspi2.0-0
+    - libuuid1
+    - libsecret-1-0
 
 win:
   icon: build/icon.png
   target:
-    - target: nsis
-      arch: [x64]
+    - nsis
 
 nsis:
   oneClick: false
