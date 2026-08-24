@@ -1,6 +1,6 @@
 {
   "name": "discordia-desktop",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "productName": "Discórdia",
   "private": true,
   "description": "Discórdia — compartilhamento de tela em grupo, P2P via WebRTC. Wrapper desktop do mostrapraeu.web.app.",

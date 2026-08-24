@@ -21,6 +21,7 @@ const WINDOW_ICON = path.join(__dirname, '..', 'build', 'icon.png');
 /** Permissões concedidas sem prompt (o site é a origem confiável do app). */
 const ALLOWED_PERMISSIONS = new Set([
   'media',
+  'screen',
   'mediaKeySystem',
   'fullscreen',
   'pointerLock',
@@ -29,11 +30,17 @@ const ALLOWED_PERMISSIONS = new Set([
   'clipboard-sanitized-write',
 ]);
 
+/** Configuração de atualização */
+const UPDATE_CHECK_INTERVAL = 4 * 60 * 60 * 1000; // 4 horas
+const VERSION_CHECK_TIMEOUT = 10000; // 10 segundos
+
 let mainWindow: BrowserWindow | null = null;
 let pickerWindow: BrowserWindow | null = null;
 let pendingShare: ((streams: Electron.Streams) => void) | null = null;
 let capturedSources: Electron.DesktopCapturerSource[] = [];
 let saveTimer: NodeJS.Timeout | null = null;
+let updateCheckTimer: NodeJS.Timeout | null = null;
+let notifiedUpdateVersion: string | null = null;
 
 /* ------------------------------------------------------------------ */
 /* Flags de linha de comando                                           */
@@ -43,7 +50,14 @@ if (process.platform === 'linux') {
   // Segue a sessão do usuário (Wayland nativo com fallback X11/XWayland)
   // e habilita o capturador PipeWire usado pelo portal de telas.
   app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
-  app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer');
+  app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer,PipeWireAudioCapture,ScreenCaptureAPI');
+}
+// Windows: melhora conectividade WebRTC (expõe IPs locais para ICE, ajuda com NAT/firewall)
+if (process.platform === 'win32') {
+  app.commandLine.appendSwitch('disable-features', 'WebRtcHideLocalIpsWithMdns');
+  app.commandLine.appendSwitch('enable-features', 'WebRTCH264WithOpenH264FFmpeg');
+  // Força uso de UDP para WebRTC (pode ajudar se TCP estiver bloqueado)
+  app.commandLine.appendSwitch('force-fieldtrials', 'WebRTC-ForceUdp/Enabled/');
 }
 // Fallback manual: DISCORDIA_DISABLE_GPU=1 ./Discordia
 if (process.env.DISCORDIA_DISABLE_GPU === '1' || process.argv.includes('--discordia-no-gpu')) {
@@ -143,6 +157,7 @@ function createMainWindow(): BrowserWindow {
   });
 
   scheduleBootUpdateCheck(win);
+  startPeriodicUpdateCheck(win);
   void win.loadURL(SITE_URL).catch(() => {
     void win.loadFile(path.join(__dirname, '..', 'index.html'));
   });
@@ -164,7 +179,10 @@ function scheduleBootUpdateCheck(win: BrowserWindow): void {
   win.webContents.once('did-finish-load', () => {
     void (async () => {
       try {
-        const res = await net.fetch(`${SITE_URL}/version.txt`, { cache: 'no-store' });
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), VERSION_CHECK_TIMEOUT);
+        const res = await net.fetch(`${SITE_URL}/version.txt`, { cache: 'no-store', signal: controller.signal });
+        clearTimeout(timeout);
         if (!res.ok) return;
         const online = (await res.text()).trim();
         const local = await win.webContents.executeJavaScript('window.__APP_VERSION__', true);
@@ -175,6 +193,81 @@ function scheduleBootUpdateCheck(win: BrowserWindow): void {
       if (!win.isDestroyed()) void win.loadURL(SITE_URL).catch(() => undefined);
     })();
   });
+}
+
+/**
+ * Busca a release mais recente do executável no GitHub (repo público, sem
+ * autenticação; limite de 60 req/h é folgado para o intervalo de checagem).
+ */
+async function fetchLatestDesktopTag(): Promise<string | null> {
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), VERSION_CHECK_TIMEOUT);
+    const res = await net.fetch('https://api.github.com/repos/emerdg/discordia_app/releases/latest', {
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+    if (!res.ok) return null;
+    const data = (await res.json()) as { tag_name?: string };
+    const tag = data.tag_name?.trim();
+    return tag && /^v\d/.test(tag) ? tag : null;
+  } catch {
+    return null;
+  }
+}
+
+/** vX.Y.Z é mais nova que a.b.c? */
+function isNewerTag(latest: string, local: string): boolean {
+  const num = (t: string): number[] =>
+    t.replace(/^v/, '').split('.').map((n) => Number.parseInt(n, 10) || 0);
+  const [l, c] = [num(latest), num(local)];
+  for (let i = 0; i < 3; i += 1) {
+    if ((l[i] ?? 0) !== (c[i] ?? 0)) return (l[i] ?? 0) > (c[i] ?? 0);
+  }
+  return false;
+}
+
+/**
+ * Retorna a tag da nova versão do EXECUTÁVEL disponível, ou null.
+ * Importante: compara com releases do repo desktop — a versão do SITE
+ * (version.txt / __APP_VERSION__) evolui por conta própria e não significa
+ * que o wrapper está desatualizado.
+ */
+async function checkForUpdate(): Promise<string | null> {
+  const latest = await fetchLatestDesktopTag();
+  if (!latest) return null;
+  return isNewerTag(latest, `v${app.getVersion()}`) ? latest : null;
+}
+
+function showUpdateNotification(win: BrowserWindow, newVersion: string): void {
+  if (notifiedUpdateVersion === newVersion) return; // Já notificou esta versão
+  notifiedUpdateVersion = newVersion;
+
+  win.webContents.send('update:available', {
+    version: newVersion,
+    currentVersion: app.getVersion(),
+    downloadUrl: 'https://github.com/emerdg/discordia_app/releases/latest',
+  });
+}
+
+function startPeriodicUpdateCheck(win: BrowserWindow): void {
+  // Verifica imediatamente na inicialização (após carregar)
+  setTimeout(async () => {
+    if (win.isDestroyed()) return;
+    const newVersion = await checkForUpdate();
+    if (newVersion) showUpdateNotification(win, newVersion);
+  }, 5000);
+
+  // Verifica periodicamente
+  updateCheckTimer = setInterval(async () => {
+    if (win.isDestroyed()) {
+      if (updateCheckTimer) clearInterval(updateCheckTimer);
+      return;
+    }
+    const newVersion = await checkForUpdate();
+    if (newVersion) showUpdateNotification(win, newVersion);
+  }, UPDATE_CHECK_INTERVAL);
 }
 
 function isAllowedUrl(rawUrl: string): boolean {
@@ -347,12 +440,31 @@ async function openPicker(
   _request: unknown,
   callback: (streams: Electron.Streams) => void,
 ): Promise<void> {
-  const sources = await desktopCapturer.getSources({
-    types: ['screen', 'window'],
-    thumbnailSize: { width: 320, height: 180 },
-    fetchWindowIcons: true,
-  });
+  let sources: Electron.DesktopCapturerSource[] = [];
+  try {
+    sources = await desktopCapturer.getSources({
+      types: ['screen', 'window'],
+      thumbnailSize: { width: 320, height: 180 },
+      fetchWindowIcons: true,
+    });
+  } catch (err) {
+    console.error('[Discordia] desktopCapturer.getSources failed:', err);
+    deny(callback);
+    return;
+  }
+
   if (!sources.length) {
+    // No Linux/Wayland, pode ser que o portal não esteja disponível ou o usuário negou
+    if (process.platform === 'linux') {
+      console.warn('[Discordia] Nenhuma fonte de captura disponível. Verifique se o portal de desktop (PipeWire/xdg-desktop-portal) está instalado e ativo.');
+      // Envia para o picker, que exibe o erro com instruções ao usuário
+      if (pickerWindow && !pickerWindow.isDestroyed()) {
+        pickerWindow.webContents.send('capture:no-sources', {
+          platform: 'linux',
+          message: 'Nenhuma tela/janela disponível para compartilhamento. No Linux/Wayland, certifique-se de que o xdg-desktop-portal e o PipeWire estão instalados e rodando.',
+        });
+      }
+    }
     deny(callback);
     return;
   }
@@ -425,8 +537,11 @@ ipcMain.on('picker:select', (_event, id: string) => {
     deny(share);
     return;
   }
-  // Áudio do sistema ('loopback') só existe no Windows. No Linux/Wayland o
-  // portal PipeWire entrega áudio da tela quando o site pede.
+  // Áudio do sistema:
+  // - Windows: 'loopback' (captura o áudio do sistema via WASAPI)
+  // - Linux/Wayland: nada a passar aqui — o portal PipeWire entrega o áudio
+  //   da tela quando o SITE pede áudio em getDisplayMedia (a API de streams
+  //   do Electron não aceita booleano; áudio do portal vem junto do vídeo).
   const audio: Electron.Streams['audio'] =
     process.platform === 'win32' ? 'loopback' : undefined;
   share({ video: source, ...(audio ? { audio } : {}) });
@@ -471,4 +586,19 @@ function registerIpc(): void {
   });
 
   ipcMain.handle('app:get-backup', () => loadBackup());
+
+  ipcMain.handle('app:check-update', async () => {
+    return await checkForUpdate();
+  });
+
+  ipcMain.handle('app:install-update', async () => {
+    // Abre a página de releases no navegador do sistema
+    await shell.openExternal('https://github.com/emerdg/discordia_app/releases/latest');
+  });
+
+  ipcMain.handle('app:dismiss-update', (_event, version: string) => {
+    if (notifiedUpdateVersion === version) {
+      notifiedUpdateVersion = null;
+    }
+  });
 }

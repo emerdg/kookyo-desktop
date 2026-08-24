@@ -26,6 +26,19 @@ linux:
       arch: [x64]
     - target: rpm
       arch: [x64]
+  # Dependências de sistema declaradas no .deb (base GTK/NSS do Electron;
+  # portais de captura do Wayland vêm do desktop distro por padrão)
+  deb:
+    depends:
+      - libgtk-3-0
+      - libnotify4
+      - libnss3
+      - libxss1
+      - libxtst6
+      - xdg-utils
+      - libatspi2.0-0
+      - libuuid1
+      - libsecret-1-0
 
 win:
   icon: build/icon.png
@@ -36,3 +49,4 @@ win:
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
+  include: build/nsis-include.nsh
