@@ -15,6 +15,10 @@ declare global {
       selectSource(id: string): void;
       cancelPicker(): void;
       onUpdateAvailable(cb: (info: { version: string; currentVersion: string; downloadUrl: string }) => void): void;
+      clearCache(): Promise<boolean>;
+      clearAllData(): Promise<boolean>;
+      getAutoStart(): Promise<boolean>;
+      setAutoStart(enabled: boolean): Promise<boolean>;
     };
   }
 }
@@ -43,6 +47,15 @@ contextBridge.exposeInMainWorld('discordia', {
   onUpdateAvailable: (cb: (info: { version: string; currentVersion: string; downloadUrl: string }) => void): void => {
     ipcRenderer.on('update:available', (_event, info) => cb(info));
   },
+
+  // Danger Zone
+  clearCache: (): Promise<boolean> => ipcRenderer.invoke('app:clear-cache'),
+  clearAllData: (): Promise<boolean> => ipcRenderer.invoke('app:clear-all-data'),
+
+  // Auto-start
+  getAutoStart: (): Promise<boolean> => ipcRenderer.invoke('app:get-auto-start'),
+  setAutoStart: (enabled: boolean): Promise<boolean> =>
+    ipcRenderer.invoke('app:set-auto-start', enabled),
 });
 
 export interface PickerSource {
