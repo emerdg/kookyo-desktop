@@ -5,6 +5,7 @@ import {
   BrowserWindow,
   Menu,
   desktopCapturer,
+  dialog,
   ipcMain,
   net,
   screen,
@@ -50,7 +51,7 @@ if (process.platform === 'linux') {
   // Segue a sessão do usuário (Wayland nativo com fallback X11/XWayland)
   // e habilita o capturador PipeWire usado pelo portal de telas.
   app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
-  app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer,PipeWireAudioCapture,ScreenCaptureAPI');
+  app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer,PipeWireV2,ScreenCaptureAPI');
 }
 // Windows: melhora conectividade WebRTC (expõe IPs locais para ICE, ajuda com NAT/firewall)
 if (process.platform === 'win32') {
@@ -74,37 +75,34 @@ if (!gotLock) {
     mainWindow.focus();
   });
 
-  recoverUncleanShutdown();
+  purgeServiceWorkerCache();
   void whenReady();
 }
 
 /**
- * O Chromium aborta o processo inteiro (SIGTRAP) quando o cache do service
- * worker está corrompido — nenhum handler em tempo de execução chega a
- * rodar. Marcador de desligamento limpo: se ele sobrou da execução
- * anterior, o app morreu de forma anormal (crash/kill/energia) e limpamos
- * o 'Service Worker' ANTES de abrir qualquer janela. localStorage e
- * IndexedDB (dados do usuário) não são tocados.
+ * O Chromium termina o renderer quando o CacheStorage está corrompido
+ * (VALIDATION_ERROR_UNEXPECTED_NULL_POINTER em blink.mojom.CacheStorage).
+ * Apagamos o diretório inteiro do Service Worker a cada startup via fs.rmSync.
+ * localStorage e IndexedDB (dados do usuário) não são tocados.
  */
-function recoverUncleanShutdown(): void {
+function purgeServiceWorkerCache(): void {
   try {
-    const sentinel = path.join(app.getPath('userData'), '.unclean-shutdown');
-    if (fs.existsSync(sentinel)) {
-      fs.rmSync(path.join(app.getPath('userData'), 'Service Worker'), {
-        recursive: true,
-        force: true,
-      });
+    const swDir = path.join(app.getPath('userData'), 'Service Worker');
+    if (fs.existsSync(swDir)) {
+      fs.rmSync(swDir, { recursive: true, force: true });
     }
-    fs.writeFileSync(sentinel, new Date().toISOString());
-    app.on('will-quit', () => {
-      try {
-        fs.rmSync(sentinel, { force: true });
-      } catch {
-        /* best-effort */
-      }
-    });
   } catch {
     /* sem acesso ao userData: segue sem proteção */
+  }
+
+  const sentinel = path.join(app.getPath('userData'), '.unclean-shutdown');
+  try {
+    fs.writeFileSync(sentinel, new Date().toISOString());
+    app.on('will-quit', () => {
+      try { fs.rmSync(sentinel, { force: true }); } catch { /* best-effort */ }
+    });
+  } catch {
+    /* best-effort */
   }
 }
 
@@ -301,7 +299,8 @@ function attachWebContentsHandlers(contents: Electron.WebContents, win: BrowserW
 
   contents.on('render-process-gone', (_event, details) => {
     if (details.reason === 'clean-exit') return;
-    handleRendererCrash(win);
+    console.error('Renderer process gone:', details);
+    handleRendererCrash(win, details);
   });
 }
 
@@ -335,16 +334,17 @@ function relaunchArgs(extra: string[]): string[] {
 
 function scheduleReload(win: BrowserWindow, delay: number): void {
   setTimeout(() => {
-    if (!win.isDestroyed()) void win.loadURL(SITE_URL).catch(() => undefined);
+    if (!win.isDestroyed()) win.reload();
   }, delay);
 }
 
-function handleRendererCrash(win: BrowserWindow): void {
+function handleRendererCrash(win: BrowserWindow, _details?: Electron.RenderProcessGoneDetails): void {
   const now = Date.now();
   while (crashTimes.length && now - crashTimes[0] > 120_000) crashTimes.shift();
   crashTimes.push(now);
 
-  if (!cacheHealed && crashTimes.length >= 3) {
+  if (!cacheHealed) {
+    console.warn('Handling renderer crash: clearing cache.');
     cacheHealed = true;
     void session.defaultSession
       .clearStorageData({ storages: ['serviceworkers', 'cachestorage'] })
@@ -379,6 +379,13 @@ function installFullscreenShortcuts(win: BrowserWindow): void {
 
   contents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return;
+
+    // Ctrl+R / Cmd+R → recarrega a página.
+    if (input.key === 'r' && (input.control || input.meta) && !input.shift && !input.alt) {
+      event.preventDefault();
+      win.reload();
+      return;
+    }
 
     if (input.key === 'F11') {
       event.preventDefault();
@@ -537,13 +544,10 @@ ipcMain.on('picker:select', (_event, id: string) => {
     deny(share);
     return;
   }
-  // Áudio do sistema:
-  // - Windows: 'loopback' (captura o áudio do sistema via WASAPI)
-  // - Linux/Wayland: nada a passar aqui — o portal PipeWire entrega o áudio
-  //   da tela quando o SITE pede áudio em getDisplayMedia (a API de streams
-  //   do Electron não aceita booleano; áudio do portal vem junto do vídeo).
+  // Áudio do sistema ('loopback'): Windows usa WASAPI, Linux usa PipeWire/PulseAudio
+  // monitor. macOS não suporta captura de áudio do sistema via getDisplayMedia.
   const audio: Electron.Streams['audio'] =
-    process.platform === 'win32' ? 'loopback' : undefined;
+    process.platform === 'darwin' ? undefined : 'loopback';
   share({ video: source, ...(audio ? { audio } : {}) });
 });
 
@@ -577,7 +581,7 @@ function registerIpc(): void {
   ipcMain.handle('app:reload', (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (win && !win.isDestroyed()) {
-      void win.loadURL(SITE_URL).catch(() => undefined);
+      win.reload();
     }
   });
 
@@ -600,5 +604,63 @@ function registerIpc(): void {
     if (notifiedUpdateVersion === version) {
       notifiedUpdateVersion = null;
     }
+  });
+
+  // --- Danger Zone ---
+
+  ipcMain.handle('app:clear-cache', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const opts: Electron.MessageBoxOptions = {
+      type: 'warning',
+      buttons: ['Limpar', 'Cancelar'],
+      defaultId: 1,
+      cancelId: 1,
+      title: 'Limpar cache',
+      message: 'Isso vai apagar o cache do Service Worker e recarregar a página.',
+    };
+    const { response } = win && !win.isDestroyed()
+      ? await dialog.showMessageBox(win, opts)
+      : await dialog.showMessageBox(opts);
+    if (response !== 0) return false;
+    purgeServiceWorkerCache();
+    if (win && !win.isDestroyed()) win.reload();
+    return true;
+  });
+
+  ipcMain.handle('app:clear-all-data', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const opts: Electron.MessageBoxOptions = {
+      type: 'warning',
+      buttons: ['Apagar tudo', 'Cancelar'],
+      defaultId: 1,
+      cancelId: 1,
+      title: 'Apagar todos os dados',
+      message: 'Isso vai apagar cache, backup local e recarregar. Suas preferências no site serão mantidas no navegador, mas o backup será perdido.',
+    };
+    const { response } = win && !win.isDestroyed()
+      ? await dialog.showMessageBox(win, opts)
+      : await dialog.showMessageBox(opts);
+    if (response !== 0) return false;
+    purgeServiceWorkerCache();
+    try {
+      const backupPath = path.join(app.getPath('userData'), 'storage.json');
+      if (fs.existsSync(backupPath)) fs.rmSync(backupPath, { force: true });
+    } catch { /* best-effort */ }
+    if (session.defaultSession) {
+      await session.defaultSession.clearStorageData({ storages: ['serviceworkers', 'cachestorage'] }).catch(() => {});
+    }
+    if (win && !win.isDestroyed()) win.reload();
+    return true;
+  });
+
+  // --- Auto-start ---
+
+  ipcMain.handle('app:get-auto-start', () => {
+    return app.getLoginItemSettings().openAtLogin;
+  });
+
+  ipcMain.handle('app:set-auto-start', (_event, enabled: boolean) => {
+    app.setLoginItemSettings({ openAtLogin: enabled });
+    return enabled;
   });
 }

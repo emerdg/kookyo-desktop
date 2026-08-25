@@ -23,7 +23,8 @@ linux:
     - AppImage
     - deb
     - rpm
-  # Dependências do .deb (GTK/NSS base do Electron)
+
+deb:
   depends:
     - libgtk-3-0
     - libnotify4
@@ -34,6 +35,13 @@ linux:
     - libatspi2.0-0
     - libuuid1
     - libsecret-1-0
+
+rpm:
+  depends:
+    - gtk3
+    - libnotify
+    - nss
+    - libXScrnSaver
 
 win:
   icon: build/icon.png
