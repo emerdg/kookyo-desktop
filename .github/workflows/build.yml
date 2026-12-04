@@ -29,7 +29,7 @@ jobs:
       - name: Publicar artefatos Linux
         uses: actions/upload-artifact@v4
         with:
-          name: discordia-linux
+          name: kookyo-linux
           if-no-files-found: error
           path: |
             dist/*.AppImage
@@ -55,7 +55,7 @@ jobs:
       - name: Publicar artefatos Windows
         uses: actions/upload-artifact@v4
         with:
-          name: discordia-windows
+          name: kookyo-windows
           if-no-files-found: error
           path: |
             dist/*.exe

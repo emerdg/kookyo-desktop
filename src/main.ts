@@ -1,3 +1,4 @@
+import { NativeOAuth } from './oauth';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -5,7 +6,6 @@ import {
   BrowserWindow,
   Menu,
   desktopCapturer,
-  dialog,
   ipcMain,
   net,
   screen,
@@ -13,35 +13,30 @@ import {
   shell,
 } from 'electron';
 import { loadBackup, saveBackup } from './store';
+import { applicationUrl,sameOrigin,localPage,externalUrl,authNavigation,permitted,safeBackup } from './security';
 
-const SITE_URL = process.env.APP_URL ?? 'https://mostrapraeu.web.app';
-const ALLOWED_HOST = 'mostrapraeu.web.app';
+const SITE_URL=applicationUrl(process.env.APP_URL??'https://kookyo.online');
+const SITE_ORIGIN=new URL(SITE_URL).origin;
+const OFFLINE_FILE=path.join(__dirname,'..','index.html');
+const PICKER_FILE=path.join(__dirname,'..','src','picker.html');
+// Explicit disposable profile for the native test harness; never use production's profile.
+if(process.env.DISCORDIA_LAB_USER_DATA&&SITE_ORIGIN!=='https://mostrapraeu.web.app'){
+ const directory=process.env.DISCORDIA_LAB_USER_DATA;
+ if(!path.isAbsolute(directory))throw new Error('LAB_PROFILE_REQUIRES_ABSOLUTE_PATH');
+ app.setPath('userData',directory);
+}else if(SITE_ORIGIN==='https://kookyo.online'||SITE_ORIGIN==='https://kookyo-online.web.app')app.setPath('userData',path.join(app.getPath('appData'),'kookyo'));
+else if(SITE_ORIGIN==='https://discordia-testes-m5.web.app')app.setPath('userData',path.join(app.getPath('appData'),'discordia-m5-testes'));
+else if(SITE_ORIGIN==='https://discordia-testes-m4.web.app')app.setPath('userData',path.join(app.getPath('appData'),'discordia-m4-testes'));
 /** Ícone do app para a janela/taskbar (Windows e X11; Wayland usa o .desktop). */
 const WINDOW_ICON = path.join(__dirname, '..', 'build', 'icon.png');
 
-/** Permissões concedidas sem prompt (o site é a origem confiável do app). */
-const ALLOWED_PERMISSIONS = new Set([
-  'media',
-  'screen',
-  'mediaKeySystem',
-  'fullscreen',
-  'pointerLock',
-  'notifications',
-  'clipboard-read',
-  'clipboard-sanitized-write',
-]);
-
-/** Configuração de atualização */
-const UPDATE_CHECK_INTERVAL = 4 * 60 * 60 * 1000; // 4 horas
-const VERSION_CHECK_TIMEOUT = 10000; // 10 segundos
-
+const nativeOAuth=new NativeOAuth(SITE_ORIGIN);
 let mainWindow: BrowserWindow | null = null;
 let pickerWindow: BrowserWindow | null = null;
 let pendingShare: ((streams: Electron.Streams) => void) | null = null;
+let requestingShare=false;
 let capturedSources: Electron.DesktopCapturerSource[] = [];
 let saveTimer: NodeJS.Timeout | null = null;
-let updateCheckTimer: NodeJS.Timeout | null = null;
-let notifiedUpdateVersion: string | null = null;
 
 /* ------------------------------------------------------------------ */
 /* Flags de linha de comando                                           */
@@ -51,14 +46,7 @@ if (process.platform === 'linux') {
   // Segue a sessão do usuário (Wayland nativo com fallback X11/XWayland)
   // e habilita o capturador PipeWire usado pelo portal de telas.
   app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
-  app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer,PipeWireV2,ScreenCaptureAPI');
-}
-// Windows: melhora conectividade WebRTC (expõe IPs locais para ICE, ajuda com NAT/firewall)
-if (process.platform === 'win32') {
-  app.commandLine.appendSwitch('disable-features', 'WebRtcHideLocalIpsWithMdns');
-  app.commandLine.appendSwitch('enable-features', 'WebRTCH264WithOpenH264FFmpeg');
-  // Força uso de UDP para WebRTC (pode ajudar se TCP estiver bloqueado)
-  app.commandLine.appendSwitch('force-fieldtrials', 'WebRTC-ForceUdp/Enabled/');
+  app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer');
 }
 // Fallback manual: DISCORDIA_DISABLE_GPU=1 ./Discordia
 if (process.env.DISCORDIA_DISABLE_GPU === '1' || process.argv.includes('--discordia-no-gpu')) {
@@ -82,8 +70,12 @@ if (!gotLock) {
 /**
  * O Chromium termina o renderer quando o CacheStorage está corrompido
  * (VALIDATION_ERROR_UNEXPECTED_NULL_POINTER em blink.mojom.CacheStorage).
- * Apagamos o diretório inteiro do Service Worker a cada startup via fs.rmSync.
- * localStorage e IndexedDB (dados do usuário) não são tocados.
+ * O site não usa CacheStorage diretamente — apenas o Service Worker (sw.js)
+ * o utiliza para assets offline, mas no app desktop o preload já trata offline.
+ *
+ * Portanto, apagamos o diretório inteiro do Service Worker a cada startup
+ * (via fs.rmSync, que funciona antes de app.whenReady). localStorage e
+ * IndexedDB (dados do usuário) não são tocados.
  */
 function purgeServiceWorkerCache(): void {
   try {
@@ -133,7 +125,7 @@ function createMainWindow(): BrowserWindow {
     height: 800,
     backgroundColor: '#0a0b16',
     icon: WINDOW_ICON,
-    title: 'Discórdia',
+    title: 'Kookyö',
     show: false,
     autoHideMenuBar: true,
     webPreferences: {
@@ -151,11 +143,10 @@ function createMainWindow(): BrowserWindow {
   installFullscreenShortcuts(win);
 
   win.on('closed', () => {
-    if (mainWindow === win) mainWindow = null;
+    if (mainWindow === win) {closePicker(true);nativeOAuth.cancel();mainWindow = null;}
   });
 
   scheduleBootUpdateCheck(win);
-  startPeriodicUpdateCheck(win);
   void win.loadURL(SITE_URL).catch(() => {
     void win.loadFile(path.join(__dirname, '..', 'index.html'));
   });
@@ -177,10 +168,7 @@ function scheduleBootUpdateCheck(win: BrowserWindow): void {
   win.webContents.once('did-finish-load', () => {
     void (async () => {
       try {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), VERSION_CHECK_TIMEOUT);
-        const res = await net.fetch(`${SITE_URL}/version.txt`, { cache: 'no-store', signal: controller.signal });
-        clearTimeout(timeout);
+        const res = await net.fetch(`${SITE_URL}/version.txt`, { cache: 'no-store' });
         if (!res.ok) return;
         const online = (await res.text()).trim();
         const local = await win.webContents.executeJavaScript('window.__APP_VERSION__', true);
@@ -188,108 +176,37 @@ function scheduleBootUpdateCheck(win: BrowserWindow): void {
       } catch {
         return; // offline ou página local: nada a fazer
       }
-      if (!win.isDestroyed()) void win.loadURL(SITE_URL).catch(() => undefined);
+      if (!win.isDestroyed()) win.reload();
     })();
   });
-}
-
-/**
- * Busca a release mais recente do executável no GitHub (repo público, sem
- * autenticação; limite de 60 req/h é folgado para o intervalo de checagem).
- */
-async function fetchLatestDesktopTag(): Promise<string | null> {
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), VERSION_CHECK_TIMEOUT);
-    const res = await net.fetch('https://api.github.com/repos/emerdg/discordia_app/releases/latest', {
-      cache: 'no-store',
-      signal: controller.signal,
-    });
-    clearTimeout(timeout);
-    if (!res.ok) return null;
-    const data = (await res.json()) as { tag_name?: string };
-    const tag = data.tag_name?.trim();
-    return tag && /^v\d/.test(tag) ? tag : null;
-  } catch {
-    return null;
-  }
-}
-
-/** vX.Y.Z é mais nova que a.b.c? */
-function isNewerTag(latest: string, local: string): boolean {
-  const num = (t: string): number[] =>
-    t.replace(/^v/, '').split('.').map((n) => Number.parseInt(n, 10) || 0);
-  const [l, c] = [num(latest), num(local)];
-  for (let i = 0; i < 3; i += 1) {
-    if ((l[i] ?? 0) !== (c[i] ?? 0)) return (l[i] ?? 0) > (c[i] ?? 0);
-  }
-  return false;
-}
-
-/**
- * Retorna a tag da nova versão do EXECUTÁVEL disponível, ou null.
- * Importante: compara com releases do repo desktop — a versão do SITE
- * (version.txt / __APP_VERSION__) evolui por conta própria e não significa
- * que o wrapper está desatualizado.
- */
-async function checkForUpdate(): Promise<string | null> {
-  const latest = await fetchLatestDesktopTag();
-  if (!latest) return null;
-  return isNewerTag(latest, `v${app.getVersion()}`) ? latest : null;
-}
-
-function showUpdateNotification(win: BrowserWindow, newVersion: string): void {
-  if (notifiedUpdateVersion === newVersion) return; // Já notificou esta versão
-  notifiedUpdateVersion = newVersion;
-
-  win.webContents.send('update:available', {
-    version: newVersion,
-    currentVersion: app.getVersion(),
-    downloadUrl: 'https://github.com/emerdg/discordia_app/releases/latest',
-  });
-}
-
-function startPeriodicUpdateCheck(win: BrowserWindow): void {
-  // Verifica imediatamente na inicialização (após carregar)
-  setTimeout(async () => {
-    if (win.isDestroyed()) return;
-    const newVersion = await checkForUpdate();
-    if (newVersion) showUpdateNotification(win, newVersion);
-  }, 5000);
-
-  // Verifica periodicamente
-  updateCheckTimer = setInterval(async () => {
-    if (win.isDestroyed()) {
-      if (updateCheckTimer) clearInterval(updateCheckTimer);
-      return;
-    }
-    const newVersion = await checkForUpdate();
-    if (newVersion) showUpdateNotification(win, newVersion);
-  }, UPDATE_CHECK_INTERVAL);
 }
 
 function isAllowedUrl(rawUrl: string): boolean {
   try {
     const url = new URL(rawUrl);
-    return url.protocol === 'https:' && url.hostname === ALLOWED_HOST;
+    return sameOrigin(url.href,SITE_ORIGIN);
   } catch {
     return false;
   }
 }
 
 function attachWebContentsHandlers(contents: Electron.WebContents, win: BrowserWindow): void {
-  contents.setWindowOpenHandler(({ url }) => {
-    if (isAllowedUrl(url)) return { action: 'allow' };
-    // Links externos (GitHub etc.) vão para o navegador do sistema.
-    void shell.openExternal(url);
-    return { action: 'deny' };
+  contents.on('will-attach-webview',event=>event.preventDefault());
+  contents.setWindowOpenHandler(({url,frameName})=>{
+    if(isAllowedUrl(contents.getURL())&&url==='about:blank'&&frameName==='kookyo-auth')return {action:'allow',overrideBrowserWindowOptions:{width:520,height:740,webPreferences:{preload:undefined,nodeIntegration:false,contextIsolation:true,sandbox:true}}};
+    if(externalUrl(url))void shell.openExternal(url);
+    return {action:'deny'};
   });
-
-  contents.on('will-navigate', (event, url) => {
-    if (isAllowedUrl(url)) return;
-    event.preventDefault();
-    if (/^https?:/i.test(url)) void shell.openExternal(url);
+  contents.on('did-create-window',child=>{
+    child.webContents.on('will-attach-webview',event=>event.preventDefault());
+    child.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+    child.webContents.on('will-navigate',(event,url)=>{if(!authNavigation(url,SITE_ORIGIN))event.preventDefault();});
+    child.webContents.on('will-redirect',(event,url)=>{if(!authNavigation(url,SITE_ORIGIN))event.preventDefault();});
   });
+  contents.on('will-navigate',(event,url)=>{
+    if(isAllowedUrl(url))return;event.preventDefault();if(externalUrl(url))void shell.openExternal(url);
+  });
+  contents.on('will-redirect',(event,url)=>{if(!isAllowedUrl(url))event.preventDefault();});
 
   // Página não carregou (sem internet no boot, DNS fora etc.) → página offline.
   contents.on('did-fail-load', (_event, code, _desc, _url, isMainFrame) => {
@@ -338,7 +255,7 @@ function scheduleReload(win: BrowserWindow, delay: number): void {
   }, delay);
 }
 
-function handleRendererCrash(win: BrowserWindow, _details?: Electron.RenderProcessGoneDetails): void {
+function handleRendererCrash(win: BrowserWindow, details: Electron.RenderProcessGoneDetails): void {
   const now = Date.now();
   while (crashTimes.length && now - crashTimes[0] > 120_000) crashTimes.shift();
   crashTimes.push(now);
@@ -380,13 +297,6 @@ function installFullscreenShortcuts(win: BrowserWindow): void {
   contents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return;
 
-    // Ctrl+R / Cmd+R → recarrega a página.
-    if (input.key === 'r' && (input.control || input.meta) && !input.shift && !input.alt) {
-      event.preventDefault();
-      win.reload();
-      return;
-    }
-
     if (input.key === 'F11') {
       event.preventDefault();
       win.setFullScreen(!win.isFullScreen());
@@ -423,55 +333,36 @@ function deny(share: ((streams: Electron.Streams) => void) | null): void {
 function registerSessionHandlers(): void {
   const ses = session.defaultSession;
 
-  ses.setPermissionRequestHandler((_wc, permission, callback) => {
-    callback(ALLOWED_PERMISSIONS.has(permission));
+  ses.setPermissionRequestHandler((wc,permission,callback,details)=>{
+    callback(wc===mainWindow?.webContents&&permitted.has(permission)&&isAllowedUrl(wc.getURL())&&details.isMainFrame===true&&sameOrigin(details.requestingUrl,SITE_ORIGIN));
   });
-
-  ses.setPermissionCheckHandler(
-    (_wc, permission /*, requestingOrigin, details */) =>
-      ALLOWED_PERMISSIONS.has(permission),
-  );
-
-  ses.setDisplayMediaRequestHandler((request, callback) => {
-    if (pickerWindow && !pickerWindow.isDestroyed()) {
+  ses.setPermissionCheckHandler((wc,permission,origin,details)=>
+    wc===mainWindow?.webContents&&permitted.has(permission)&&isAllowedUrl(wc.getURL())&&sameOrigin(origin,SITE_ORIGIN)&&details.isMainFrame===true);
+  ses.setDisplayMediaRequestHandler((request,callback)=>{
+    if(!mainWindow||request.frame!==mainWindow.webContents.mainFrame||!isAllowedUrl(request.frame.url)){deny(callback);return;}
+    if (requestingShare || pickerWindow && !pickerWindow.isDestroyed()) {
       // Um seletor já está aberto: foca e nega a nova requisição.
-      pickerWindow.focus();
+      pickerWindow?.focus();
       deny(callback);
       return;
     }
-    openPicker(request.frame ? request : null, callback);
+    requestingShare=true;
+    const complete=(streams:Electron.Streams)=>{requestingShare=false;callback(streams);};
+    void openPicker(request,complete).catch(()=>{capturedSources=[];deny(complete);});
   }, { useSystemPicker: false });
 }
 
 async function openPicker(
-  _request: unknown,
+  request: {frame?:Electron.WebFrameMain|null},
   callback: (streams: Electron.Streams) => void,
 ): Promise<void> {
-  let sources: Electron.DesktopCapturerSource[] = [];
-  try {
-    sources = await desktopCapturer.getSources({
-      types: ['screen', 'window'],
-      thumbnailSize: { width: 320, height: 180 },
-      fetchWindowIcons: true,
-    });
-  } catch (err) {
-    console.error('[Discordia] desktopCapturer.getSources failed:', err);
-    deny(callback);
-    return;
-  }
-
+  const sources = await desktopCapturer.getSources({
+    types: ['screen', 'window'],
+    thumbnailSize: { width: 320, height: 180 },
+    fetchWindowIcons: true,
+  });
+  if(!mainWindow||request.frame!==mainWindow.webContents.mainFrame||!isAllowedUrl(request.frame?.url??'')){deny(callback);return;}
   if (!sources.length) {
-    // No Linux/Wayland, pode ser que o portal não esteja disponível ou o usuário negou
-    if (process.platform === 'linux') {
-      console.warn('[Discordia] Nenhuma fonte de captura disponível. Verifique se o portal de desktop (PipeWire/xdg-desktop-portal) está instalado e ativo.');
-      // Envia para o picker, que exibe o erro com instruções ao usuário
-      if (pickerWindow && !pickerWindow.isDestroyed()) {
-        pickerWindow.webContents.send('capture:no-sources', {
-          platform: 'linux',
-          message: 'Nenhuma tela/janela disponível para compartilhamento. No Linux/Wayland, certifique-se de que o xdg-desktop-portal e o PipeWire estão instalados e rodando.',
-        });
-      }
-    }
     deny(callback);
     return;
   }
@@ -531,7 +422,8 @@ async function openPicker(
   });
 }
 
-ipcMain.on('picker:select', (_event, id: string) => {
+ipcMain.on('picker:select', (event, id: unknown) => {
+  if(!pickerSender(event)||typeof id!=='string'||id.length>512)return;
   const share = pendingShare;
   const source = capturedSources.find((s) => s.id === id);
   const win = pickerWindow;
@@ -544,14 +436,15 @@ ipcMain.on('picker:select', (_event, id: string) => {
     deny(share);
     return;
   }
-  // Áudio do sistema ('loopback'): Windows usa WASAPI, Linux usa PipeWire/PulseAudio
-  // monitor. macOS não suporta captura de áudio do sistema via getDisplayMedia.
+  // Áudio do sistema ('loopback') só existe no Windows. No Linux/Wayland o
+  // portal PipeWire entrega áudio da tela quando o site pede.
   const audio: Electron.Streams['audio'] =
-    process.platform === 'darwin' ? undefined : 'loopback';
+    process.platform === 'win32' ? 'loopback' : undefined;
   share({ video: source, ...(audio ? { audio } : {}) });
 });
 
-ipcMain.on('picker:cancel', () => {
+ipcMain.on('picker:cancel', (event) => {
+  if(!pickerSender(event))return;
   closePicker(true);
 });
 
@@ -569,98 +462,23 @@ function closePicker(cancelPending: boolean): void {
 /* IPC do app (reload/offline + backup do localStorage)                */
 /* ------------------------------------------------------------------ */
 
-function scheduleBackup(data: Record<string, string>): void {
-  if (saveTimer) clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    saveTimer = null;
-    saveBackup(data);
-  }, 800);
+function pickerSender(event:Electron.IpcMainEvent):boolean {
+ return !!pickerWindow&&event.sender===pickerWindow.webContents&&event.senderFrame===pickerWindow.webContents.mainFrame&&localPage(event.senderFrame.url,PICKER_FILE);
 }
-
-function registerIpc(): void {
-  ipcMain.handle('app:reload', (event) => {
-    const win = BrowserWindow.fromWebContents(event.sender);
-    if (win && !win.isDestroyed()) {
-      win.reload();
-    }
-  });
-
-  ipcMain.handle('app:backup-localstorage', (_event, data: Record<string, string>) => {
-    if (data && typeof data === 'object') scheduleBackup(data);
-  });
-
-  ipcMain.handle('app:get-backup', () => loadBackup());
-
-  ipcMain.handle('app:check-update', async () => {
-    return await checkForUpdate();
-  });
-
-  ipcMain.handle('app:install-update', async () => {
-    // Abre a página de releases no navegador do sistema
-    await shell.openExternal('https://github.com/emerdg/discordia_app/releases/latest');
-  });
-
-  ipcMain.handle('app:dismiss-update', (_event, version: string) => {
-    if (notifiedUpdateVersion === version) {
-      notifiedUpdateVersion = null;
-    }
-  });
-
-  // --- Danger Zone ---
-
-  ipcMain.handle('app:clear-cache', async (event) => {
-    const win = BrowserWindow.fromWebContents(event.sender);
-    const opts: Electron.MessageBoxOptions = {
-      type: 'warning',
-      buttons: ['Limpar', 'Cancelar'],
-      defaultId: 1,
-      cancelId: 1,
-      title: 'Limpar cache',
-      message: 'Isso vai apagar o cache do Service Worker e recarregar a página.',
-    };
-    const { response } = win && !win.isDestroyed()
-      ? await dialog.showMessageBox(win, opts)
-      : await dialog.showMessageBox(opts);
-    if (response !== 0) return false;
-    purgeServiceWorkerCache();
-    if (win && !win.isDestroyed()) win.reload();
-    return true;
-  });
-
-  ipcMain.handle('app:clear-all-data', async (event) => {
-    const win = BrowserWindow.fromWebContents(event.sender);
-    const opts: Electron.MessageBoxOptions = {
-      type: 'warning',
-      buttons: ['Apagar tudo', 'Cancelar'],
-      defaultId: 1,
-      cancelId: 1,
-      title: 'Apagar todos os dados',
-      message: 'Isso vai apagar cache, backup local e recarregar. Suas preferências no site serão mantidas no navegador, mas o backup será perdido.',
-    };
-    const { response } = win && !win.isDestroyed()
-      ? await dialog.showMessageBox(win, opts)
-      : await dialog.showMessageBox(opts);
-    if (response !== 0) return false;
-    purgeServiceWorkerCache();
-    try {
-      const backupPath = path.join(app.getPath('userData'), 'storage.json');
-      if (fs.existsSync(backupPath)) fs.rmSync(backupPath, { force: true });
-    } catch { /* best-effort */ }
-    if (session.defaultSession) {
-      await session.defaultSession.clearStorageData({ storages: ['serviceworkers', 'cachestorage'] }).catch(() => {});
-    }
-    if (win && !win.isDestroyed()) win.reload();
-    return true;
-  });
-
-  // --- Auto-start ---
-
-  ipcMain.handle('app:get-auto-start', () => {
-    return app.getLoginItemSettings().openAtLogin;
-  });
-
-  ipcMain.handle('app:set-auto-start', (_event, enabled: boolean) => {
-    app.setLoginItemSettings({ openAtLogin: enabled });
-    return enabled;
-  });
+function appSender(event:Electron.IpcMainInvokeEvent,offline=false):boolean {
+ return !!mainWindow&&event.sender===mainWindow.webContents&&event.senderFrame===mainWindow.webContents.mainFrame&&(isAllowedUrl(event.senderFrame.url)||offline&&localPage(event.senderFrame.url,OFFLINE_FILE));
+}
+function scheduleBackup(data:Record<string,string>):void {
+ if(saveTimer)clearTimeout(saveTimer);
+ saveTimer=setTimeout(()=>{saveTimer=null;saveBackup(SITE_ORIGIN,data);},800);
+}
+function registerIpc():void {
+ const authSender=(event:Electron.IpcMainInvokeEvent)=>{if(!['https://discordia-testes-m4.web.app','https://discordia-testes-m5.web.app','https://kookyo.online','https://kookyo-online.web.app'].includes(SITE_ORIGIN)||!appSender(event))throw new Error('IPC_DENIED');};
+ ipcMain.handle('auth:begin',event=>{authSender(event);return nativeOAuth.begin();});
+ ipcMain.handle('auth:open',(event,id:unknown,url:unknown)=>{authSender(event);return nativeOAuth.open(id,url);});
+ ipcMain.handle('auth:wait',(event,id:unknown)=>{authSender(event);return nativeOAuth.wait(id);});
+ ipcMain.handle('auth:cancel',(event,id:unknown)=>{authSender(event);if(typeof id!=='string')throw new Error('INVALID_ARGUMENT');nativeOAuth.cancel(id);});
+ ipcMain.handle('app:reload',event=>{if(!appSender(event,true))throw new Error('IPC_DENIED');if(mainWindow&&!mainWindow.isDestroyed())void mainWindow.loadURL(SITE_URL);});
+ ipcMain.handle('app:backup-localstorage',(event,data:unknown)=>{if(!appSender(event))throw new Error('IPC_DENIED');const safe=safeBackup(data);if(!safe)throw new Error('INVALID_BACKUP');scheduleBackup(safe);});
+ ipcMain.handle('app:get-backup',event=>{if(!appSender(event))throw new Error('IPC_DENIED');return loadBackup(SITE_ORIGIN);});
 }

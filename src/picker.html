@@ -111,25 +111,6 @@
       padding: 48px 0;
       font-size: 14px;
     }
-    .error-box {
-      background: rgba(239, 68, 68, 0.1);
-      border: 1px solid #ef4444;
-      border-radius: 12px;
-      padding: 20px;
-      color: #fca5a5;
-      font-size: 13px;
-      line-height: 1.5;
-      text-align: left;
-    }
-    .error-box code {
-      background: rgba(0, 0, 0, 0.3);
-      padding: 2px 6px;
-      border-radius: 4px;
-      font-family: monospace;
-      font-size: 12px;
-    }
-    .error-box ul { margin: 10px 0 0 20px; }
-    .error-box li { margin: 6px 0; }
     footer {
       flex: none;
       padding: 10px 18px;
@@ -162,10 +143,6 @@
       <div class="section-title">Janelas</div>
       <div class="grid" id="windows"></div>
     </div>
-    <div id="error-wrap" hidden>
-      <div class="section-title">Erro</div>
-      <div class="error-box" id="error-box"></div>
-    </div>
   </main>
   <footer>Enter seleciona · setas navegam · <kbd>Esc</kbd> cancela</footer>
 
@@ -173,8 +150,6 @@
     const statusEl = document.getElementById('status');
     const screensWrap = document.getElementById('screens-wrap');
     const windowsWrap = document.getElementById('windows-wrap');
-    const errorWrap = document.getElementById('error-wrap');
-    const errorBox = document.getElementById('error-box');
 
     let cards = [];
     let focusIndex = -1;
@@ -234,14 +209,6 @@
       focusCard(0);
     }
 
-    function showError(message) {
-      statusEl.hidden = true;
-      screensWrap.hidden = true;
-      windowsWrap.hidden = true;
-      errorWrap.hidden = false;
-      errorBox.innerHTML = message;
-    }
-
     function choose(id) {
       window.discordia.selectSource(id);
     }
@@ -278,21 +245,6 @@
     window.addEventListener('keydown', (e) => { if (e.key === 'Enter' && focusIndex >= 0 && document.activeElement === document.body) cards[focusIndex]?.click(); });
 
     window.discordia.onSources(render);
-    window.discordia.onNoCaptureSources((info) => {
-      if (info.platform === 'linux') {
-        showError(`
-          <strong>Compartilhamento de tela indisponível</strong>
-          <p>${info.message}</p>
-          <ul>
-            <li>Instale <code>xdg-desktop-portal</code> e <code>xdg-desktop-portal-gtk</code> (ou <code>xdg-desktop-portal-kde</code> no KDE)</li>
-            <li>Certifique-se de que o <code>PipeWire</code> está rodando: <code>systemctl --user status pipewire</code></li>
-            <li>Reinicie o app após instalar/configurar</li>
-          </ul>
-        `);
-      } else {
-        showError(`<strong>Erro:</strong> ${info.message}`);
-      }
-    });
   </script>
 </body>
 </html>

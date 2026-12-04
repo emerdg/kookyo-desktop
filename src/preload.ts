@@ -1,61 +1,25 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
-/** Forma da ponte exposta abaixo — disponível nas páginas do app e do site. */
-declare global {
-  interface Window {
-    discordia?: {
-      reload(): Promise<void>;
-      saveBackup(data: Record<string, string>): Promise<void>;
-      getBackup(): Promise<Record<string, string>>;
-      checkUpdate(): Promise<string | null>;
-      installUpdate(): Promise<void>;
-      dismissUpdate(version: string): Promise<void>;
-      onSources(cb: (sources: PickerSource[]) => void): void;
-      onNoCaptureSources(cb: (info: { platform: string; message: string }) => void): void;
-      selectSource(id: string): void;
-      cancelPicker(): void;
-      onUpdateAvailable(cb: (info: { version: string; currentVersion: string; downloadUrl: string }) => void): void;
-      clearCache(): Promise<boolean>;
-      clearAllData(): Promise<boolean>;
-      getAutoStart(): Promise<boolean>;
-      setAutoStart(enabled: boolean): Promise<boolean>;
-    };
-  }
-}
-
 /**
  * Ponte mínima exposta ao renderer como window.discordia.
  * - picker.html: recebe fontes e responde a seleção/cancelamento.
  * - site + página offline: reload controlado e backup do localStorage.
  */
-contextBridge.exposeInMainWorld('discordia', {
-  reload: (): Promise<void> => ipcRenderer.invoke('app:reload'),
-  saveBackup: (data: Record<string, string>): Promise<void> =>
-    ipcRenderer.invoke('app:backup-localstorage', data),
-  getBackup: (): Promise<Record<string, string>> => ipcRenderer.invoke('app:get-backup'),
-  checkUpdate: (): Promise<string | null> => ipcRenderer.invoke('app:check-update'),
-  installUpdate: (): Promise<void> => ipcRenderer.invoke('app:install-update'),
-  dismissUpdate: (version: string): Promise<void> => ipcRenderer.invoke('app:dismiss-update', version),
-  onSources: (cb: (sources: PickerSource[]) => void): void => {
-    ipcRenderer.on('picker:sources', (_event, sources) => cb(sources));
-  },
-  onNoCaptureSources: (cb: (info: { platform: string; message: string }) => void): void => {
-    ipcRenderer.on('capture:no-sources', (_event, info) => cb(info));
-  },
-  selectSource: (id: string): void => ipcRenderer.send('picker:select', id),
-  cancelPicker: (): void => ipcRenderer.send('picker:cancel'),
-  onUpdateAvailable: (cb: (info: { version: string; currentVersion: string; downloadUrl: string }) => void): void => {
-    ipcRenderer.on('update:available', (_event, info) => cb(info));
-  },
-
-  // Danger Zone
-  clearCache: (): Promise<boolean> => ipcRenderer.invoke('app:clear-cache'),
-  clearAllData: (): Promise<boolean> => ipcRenderer.invoke('app:clear-all-data'),
-
-  // Auto-start
-  getAutoStart: (): Promise<boolean> => ipcRenderer.invoke('app:get-auto-start'),
-  setAutoStart: (enabled: boolean): Promise<boolean> =>
-    ipcRenderer.invoke('app:set-auto-start', enabled),
+const isPicker=location.protocol==='file:'&&location.pathname.endsWith('/src/picker.html');
+const isOffline=location.protocol==='file:'&&location.pathname.endsWith('/index.html');
+if(isPicker)contextBridge.exposeInMainWorld('discordia',{
+ onSources:(cb:(sources:PickerSource[])=>void)=>{ipcRenderer.on('picker:sources',(_event,sources)=>cb(sources));},
+ selectSource:(id:string)=>{if(typeof id==='string'&&id.length<=512)ipcRenderer.send('picker:select',id);},
+ cancelPicker:()=>ipcRenderer.send('picker:cancel'),
+});
+else if(location.protocol==='https:'||isOffline)contextBridge.exposeInMainWorld('discordia',{
+ oauthBegin:()=>ipcRenderer.invoke('auth:begin'),
+ oauthOpen:(id:string,url:string)=>ipcRenderer.invoke('auth:open',id,url),
+ oauthWait:(id:string)=>ipcRenderer.invoke('auth:wait',id),
+ oauthCancel:(id:string)=>ipcRenderer.invoke('auth:cancel',id),
+ reload:():Promise<void>=>ipcRenderer.invoke('app:reload'),
+ saveBackup:(data:Record<string,string>):Promise<void>=>ipcRenderer.invoke('app:backup-localstorage',data),
+ getBackup:():Promise<Record<string,string>>=>ipcRenderer.invoke('app:get-backup'),
 });
 
 export interface PickerSource {
@@ -138,9 +102,10 @@ function startOfflineWatcher(): void {
 
 function collectLocalStorage(): Record<string, string> {
   const out: Record<string, string> = {};
-  for (let i = 0; i < localStorage.length; i += 1) {
-    const key = localStorage.key(i);
-    if (key !== null) out[key] = localStorage.getItem(key) ?? '';
+  // Account-scoped data stays in Chromium's own profile; never back up Auth tokens.
+  if(localStorage.getItem('discordia:account-owner'))return out;
+  for(const key of ['discordia:prefs','discordia:rooms','discordia:user-sections']){
+    const value=localStorage.getItem(key);if(value!==null)out[key]=value;
   }
   return out;
 }
@@ -171,89 +136,7 @@ async function startBackup(): Promise<void> {
   setInterval(push, 30_000);
 }
 
-if (location.protocol === 'http:' || location.protocol === 'https:') {
+if (location.protocol === 'https:') {
   startOfflineWatcher();
   void startBackup();
-  setupUpdateNotification();
-}
-
-function setupUpdateNotification(): void {
-  let dismissedVersion: string | null = null;
-  try {
-    dismissedVersion = sessionStorage.getItem('discordia-dismissed-update');
-  } catch {
-    /* ignore */
-  }
-
-  window.discordia?.onUpdateAvailable((info) => {
-    if (dismissedVersion === info.version) return;
-
-    const existing = document.getElementById('discordia-update-banner');
-    if (existing) existing.remove();
-
-    const banner = document.createElement('div');
-    banner.id = 'discordia-update-banner';
-    banner.style.cssText = `
-      position: fixed;
-      bottom: 20px;
-      right: 20px;
-      z-index: 2147483646;
-      background: #121423;
-      border: 1px solid #262a42;
-      border-radius: 12px;
-      padding: 16px 20px;
-      max-width: 380px;
-      box-shadow: 0 8px 32px rgba(0,0,0,0.4);
-      font-family: Inter Variable, Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-      color: #eef0ff;
-      animation: slideIn 0.3s ease;
-    `;
-    banner.innerHTML = `
-      <style>
-        @keyframes slideIn { from { opacity: 0; transform: translateY(20px); } to { opacity: 1; transform: translateY(0); } }
-        #discordia-update-banner .title { font-weight: 600; font-size: 14px; margin-bottom: 6px; }
-        #discordia-update-banner .desc { font-size: 13px; color: #b9bede; margin-bottom: 12px; }
-        #discordia-update-banner .actions { display: flex; gap: 8px; }
-        #discordia-update-banner button {
-          border: 0; cursor: pointer; padding: 8px 16px; border-radius: 8px;
-          font-weight: 600; font-size: 13px; color: #fff;
-        }
-        #discordia-update-banner .btn-primary {
-          background: linear-gradient(135deg, #6c7bff, #a855f7);
-        }
-        #discordia-update-banner .btn-secondary {
-          background: rgba(255,255,255,0.1);
-          color: #b9bede;
-        }
-        #discordia-update-banner .btn-secondary:hover { background: rgba(255,255,255,0.15); }
-      </style>
-      <div class="title">🔔 Atualização disponível: v${info.version}</div>
-      <div class="desc">Uma nova versão do Discórdia está disponível. Atualize para obter melhorias e correções.</div>
-      <div class="actions">
-        <button class="btn-primary" id="discordia-update-install">Atualizar agora</button>
-        <button class="btn-secondary" id="discordia-update-dismiss">Depois</button>
-      </div>
-    `;
-
-    document.body.appendChild(banner);
-
-    banner.querySelector('#discordia-update-install')?.addEventListener('click', async () => {
-      try {
-        await window.discordia?.installUpdate();
-        banner.remove();
-      } catch {
-        /* ignore */
-      }
-    });
-
-    banner.querySelector('#discordia-update-dismiss')?.addEventListener('click', () => {
-      dismissedVersion = info.version;
-      try {
-        sessionStorage.setItem('discordia-dismissed-update', info.version);
-      } catch {
-        /* ignore */
-      }
-      banner.remove();
-    });
-  });
 }

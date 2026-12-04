@@ -1,45 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { app } from 'electron';
-
-/**
- * Backup opcional do localStorage do site em um arquivo JSON dentro do
- * userData (~/.config/discordia-desktop/storage.json). O localStorage da
- * partição já sobrevive entre sessões; este arquivo é uma segunda linha de
- * defesa (e permite inspecionar/restaurar dados manualmente).
- */
-
-let cachedPath: string | null = null;
-
-function filePath(): string {
-  if (!cachedPath) cachedPath = path.join(app.getPath('userData'), 'storage.json');
-  return cachedPath;
+import {createHash} from 'node:crypto';
+import {app} from 'electron';
+import {safeBackup} from './security';
+const filePath=(origin:string)=>path.join(app.getPath('userData'),'storage-v2-'+createHash('sha256').update(origin).digest('hex').slice(0,24)+'.json');
+export function loadBackup(origin:string):Record<string,string>{
+ try{const value=JSON.parse(fs.readFileSync(filePath(origin),'utf8'));if(value.origin!==origin)return {};return safeBackup(value.localStorage)??{};}catch{return {};}
 }
-
-export function loadBackup(): Record<string, string> {
-  try {
-    const raw = fs.readFileSync(filePath(), 'utf8');
-    const parsed: unknown = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object') {
-      const ls = (parsed as { localStorage?: unknown }).localStorage;
-      if (ls && typeof ls === 'object' && !Array.isArray(ls)) {
-        return ls as Record<string, string>;
-      }
-    }
-  } catch {
-    /* arquivo ausente ou inválido */
-  }
-  return {};
-}
-
-export function saveBackup(data: Record<string, string>): void {
-  try {
-    const file = filePath();
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify({ savedAt: new Date().toISOString(), localStorage: data }, null, 2)}\n`);
-    fs.renameSync(tmp, file);
-  } catch {
-    /* sem permissão/disco cheio: backup é best-effort */
-  }
+export function saveBackup(origin:string,data:Record<string,string>):void {
+ const safe=safeBackup(data);if(!safe)return;
+ try{const file=filePath(origin);fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});const tmp=file+'.tmp';fs.writeFileSync(tmp,JSON.stringify({origin,savedAt:new Date().toISOString(),localStorage:safe}),{mode:0o600});fs.chmodSync(tmp,0o600);fs.renameSync(tmp,file);}catch{/* preserve existing backup on write failure */}
 }

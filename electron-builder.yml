@@ -1,6 +1,7 @@
+# appId mantido do Discórdia para que o instalador do Windows atualize a instalação antiga.
 appId: app.discordia.desktop
-productName: Discórdia
-executableName: discordia-desktop
+productName: Kookyö
+executableName: kookyo-desktop
 artifactName: ${name}-${version}-${os}-${arch}.${ext}
 
 directories:
@@ -20,9 +21,12 @@ linux:
   icon: build/icon.png
   syncDesktopName: true
   target:
-    - AppImage
-    - deb
-    - rpm
+    - target: AppImage
+      arch: [x64]
+    - target: deb
+      arch: [x64]
+    - target: rpm
+      arch: [x64]
 
 deb:
   depends:
@@ -35,6 +39,8 @@ deb:
     - libatspi2.0-0
     - libuuid1
     - libsecret-1-0
+  # Substitui o pacote antigo com o nome Discórdia.
+  fpm: ["--replaces=discordia-desktop", "--conflicts=discordia-desktop"]
 
 rpm:
   depends:
@@ -42,11 +48,13 @@ rpm:
     - libnotify
     - nss
     - libXScrnSaver
+  fpm: ["--replaces=discordia-desktop", "--conflicts=discordia-desktop"]
 
 win:
   icon: build/icon.png
   target:
-    - nsis
+    - target: nsis
+      arch: [x64]
 
 nsis:
   oneClick: false
